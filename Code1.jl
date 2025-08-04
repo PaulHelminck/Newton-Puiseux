@@ -1,0 +1,625 @@
+
+######
+###Multivariate Newton-Puiseux series code v0.1 (02/08/25)
+######
+
+###In this code, we define the main functions we need to calculate power series expansions of univariate polynomials over general domains A
+### of finite type over a field K. 
+### The ambient ring in question will be denoted by R. 
+### It will be assumed to be a polynomial ring over a field K.
+### To include quotient rings A, we view this polynomial ring R as consisting of 3 parts:
+###1) The variable of the univariate polynomial, which is denoted by z. This will always be the first variable.
+### This encodes the finite covering that we are interested in. 
+###2) The coefficient variables of the algebra A. These will always come after the covering variable.
+###3) The parameter variables of A. These will come after the coefficient variables.  
+
+#####
+### The code requires us to work with state vectors. These are 1 \times 8 vectors containing the following:
+### 1) The current polynomial f.
+### 2) The ambient polynomial ring R.
+### 3) The set of relations S.
+### 4) The number of coefficient variables c1.
+### 5) The number of parameter variables c2.
+### 6) The approximation height r.
+### 7) The current set of approximations V. 
+### 8) The current state of the algorithm, which is either "etale" or "tropical". 
+### During the algorithms, these will be stored in a large array denoted by C. 
+### At the beginning of the algorithm, the array C together with an initial state vector has to be initialized. 
+### For examples of proper state vectors, we refer the user to the examples: Examples 3.20 and 4.12.
+#####
+
+###Outline of the algorithm.
+#The main loop can be found in IterationNP(C,i,r). 
+#Here, for a given array C, a choice of current polynomial i and an approximation height r, the code runs the discrete NP algorithm up
+#to order r. In this process, new polynomials might be added to the array. 
+#
+
+
+###Remarks
+###1) In the algorithm, we will often set the regular parameters to be zero. 
+###2) The variables of the coefficient ring will be expanded upon during the algorithm. 
+### We will think of A as being (K[w_{1},...,w_{m}]/J)[x_{1},...,x_{n}]. 
+### Here J is always assumed to be prime in K[w_{1},...,w_{m}]. 
+
+
+
+###
+###These are the algebra creation functions
+###
+
+function Subdivided1Algebra(K,V1,V2)
+    ### This function takes a field K and two vectors V1 and V2, and creates a polynomial ring
+    ### R3, with variables z, V1 and V2. 
+    ### The variable z is the covering variable.
+    ### The set of variables V1 are for the coefficient ring.
+    ### The set of variables V2 are for the polynomial ring over the coefficient ring.
+
+    ###Input: A field K, a vector V1 of variables (Type: String), and a vector V2 of variables (Type:String).
+    ###Output: A polynomial ring R3, with integers c1 and c2 giving the length of V1 and V2, so that gens(R3)[2:2+c1] are the
+    ### variables of V1, and gens(R3)[2+c1+1:2+c1+c2] are the variables of V2.
+    c1=length(V1);
+    c2=length(V2);
+    V=vcat(V1, V2);
+    VV=vcat("z", V);
+    R3, _ = polynomial_ring(K, VV);
+    return R3, c1, c2
+end
+
+
+function CreateSimpleAlgebra(R,c1,c2)
+    ###For a polynomial in the first variable z of R, this function creates a new polynomial ring R1=R[w]. 
+    ###Input: A polynomial ring R, integers c1 and c2. Integer c2 is assumed to be non-zero. 
+    ###Output: A polynomial ring R1, integers d1 and d2, an embedding from R to R1.  
+    K=base_ring(R);
+    V0=gens(R)
+    ###We create a list V1 that contains the coefficient variables of R together with a new variable.
+    ### We use the name "w$c" for the new variable, where c is the length of V1. 
+    ###The list V2 contains the polynomial variables of R. 
+    V1=String[]
+    V2=String[]
+    if c1 == 0
+        push!(V1, "w1")
+    else
+
+        for i in 1:c1
+            d0=gens(R)[1+i]
+            d1=string(d0)
+            push!(V1, d1)
+        end
+        c=c1+1
+        dd=join(["w",string(c)])
+        push!(V1, dd)
+    end
+
+
+ 
+    for i in 1:c2
+        d0=gens(R)[1+i+c1]
+        d1=string(d0)
+        push!(V2, d1)
+    end
+
+    ###Create new algebra
+    R1, d1, d2 = Subdivided1Algebra(K,V1,V2);
+    V0=gens(R1)
+    ### In the below, we define a list VV that contains the variables of R0, but considered as elements of R1.
+    VV=[]
+    push!(VV,gens(R1)[1])
+    for i in 2:c1+1
+        push!(VV,gens(R1)[i])
+    end
+    for i in 1:c2
+        push!(VV,gens(R1)[i+c1+2])
+    end
+
+    ### Create the embedding from R to R1. 
+     embed=hom(R,R1,VV)
+
+     return R1, c1+1,c2,embed
+end
+
+
+function AlgebraFromPolynomial(R,c1,c2,S,f)
+    ###Given a polynomial ring R with a collection of polynomials S (the relations) and a univariate polynomial f in the first variable,
+    ###this function constructs a new algebra R' with one more variable w, an embedding R->R' and a new set of relations S'=S\cup f(w)
+    ### We assume that this polynomial f is irreducible modulo the ideal generated by S. 
+    ### Here c1 is the number of coefficient variables.
+    ### c2 is the number of parameter variables. 
+
+    ###Input:   A polynomial ring R with Covering Variable gens(R)[1].
+    ###         The number of coefficient variables c1.
+    ###         The number of parameter variables c2.
+    ###         A vector S of polynomials g in R. These give the relations in the coefficients.
+    ###         A polynomial f in the covering variable. 
+    ###Output:  A ring R2.
+    ###         The number of coefficient variables d1.
+    ###         The number of parameter variables c2.
+    ###         The reduction map red=ReductionMap(R2,0) for the last variable of R2. 
+    ###         The set of new relations AlgPols.
+    ###         The new coeffient variable.
+    ###         The covering variable.
+    ###         The current parameter for the NP-iteration. 
+    ###
+    AlgPols=[];
+    R2,d1,d2,embed=CreateSimpleAlgebra(R,c1,c2);
+    fnew=embed(f);
+    fnew2=ReInterpret(R2,d1,fnew);
+    AlgPolsNew=[embed(g) for g in S];
+    AlgPols=push!(AlgPolsNew,fnew2);
+    J=ideal(R2,AlgPols);
+    c=length(gens(R2));
+    NewCoefficient=gens(R2)[d1+1];
+    CoveringVariable=gens(R2)[1];
+    CurrentParameter=gens(R2)[c];
+    return R2,d1,d2,embed,AlgPols,NewCoefficient,CoveringVariable,CurrentParameter;
+end
+
+
+###
+###
+###
+
+
+###
+###
+### These are the reduction functions we use in the algorithm. 
+### The first sets variables x_{i} to zero in a given polynomial. 
+### The second and third reduce polynomials modulo an ideal J, given as a list of generators V1. 
+### 
+
+function ReductionMap(R,k)
+    ####This defines the reduction map for R.
+    ###Current height=k
+    ###Input: A polynomial ring R and a non-negative integer k.
+    ###Output : A reduction map from R to R with the last k variables set to zero.
+    V=gens(R)
+    c=length(V);
+    for i in 0:k
+        V[c-i]=zero(R);
+    end
+    red=hom(R,R,V)
+    return red
+end
+
+function ReduceModuloIdeal(R,V1,V2)
+    ###This function takes a polynomial ring R, and two vectors V1 and V2, and reduces the elements of V2 modulo the ideal generated by V1.
+    ###Input: A polynomial ring R, a vector V1 of elements in R, and a vector V2 of elements in R.
+    ###Output: A vector of elements in R, which are the reductions of the elements of V2 modulo the ideal generated by V1.
+    V=[]
+    for g in V2
+        if length(V1)>1
+            #gred=reduce(g,V1,complete_reduction=true);
+        ###
+        ###Replacing the previous line by the following line gives an expression in terms of the original variables. This will often be much slower however. 
+        ###
+            gred=reduce(g,V1,ordering=lex(R),complete_reduction=true);
+        ###
+            push!(V,gred)
+        else
+            gred=g 
+            push!(V,gred)
+        end
+    end
+    return V;
+end
+
+function ReducePolynomialModuloIdeal(R,f,V1)
+    S=StandardRepresentation(R,f)
+    V=ReduceModuloIdeal(R,V1,S)
+    g=SRtoElement(V,R)
+    return g
+end
+
+###
+###
+###
+
+
+######
+###These are the tropical functions that perform calculations with valuations of polynomials.
+### This includes:
+### 1) a general function to calculate the valuation of a polynomial wrt a variable xi.
+### 2) A function to calculate the tropical roots of a univariate polynomial with respect to a variable xi. 
+### 3) A function to scale a univariate polynomial according to valuation data. 
+### 4) A function to transport a vector of valuations to a tropical polynomial.
+### 5) A function to calculate the Gauss valuation of a univariate polynomial wrt a variable xi.
+### 6) A function to remove the content of a polynomial with respect to a variable xi.
+######
+
+function Valuation(R,g,k)
+    #The valuation of g with respect to variable number k.
+    #Input: polynomial g in a ring R. 
+    #The ring R is assumed to be a polynomial ring over a field. 
+    #Output: Valuation of g with respect to variable number k of R. 
+    #This valuation is an element of the tropical semiring (min).
+    S=tropical_semiring(min)
+    nul=zero(S)
+        if g == 0
+            return nul
+        end
+    exp=collect(exponents(g))
+    c=length(exp)
+    r0=exp[1][k]
+    for i in 1:c 
+        r=exp[i][k]
+        if r< r0
+            r0=r
+        end
+    end
+    return S(r0)
+end     
+
+function TropicalRoots(R,f,k)
+    ###This function calculates the valuations of the roots of f with respect to the variable k.
+    ###
+    ###Bug: the function "roots" in Oscar does not give infinity as a root. 
+    ###
+    V=StandardRepresentation(R,f)
+    W=[]
+    for i in 1:length(V)
+        W=push!(W,Valuation(R,V[i],k))
+    end
+    H=VectorToTropicalPolynomial(W);
+    return roots(H)
+end 
+
+function ValuationScaling(R,f,k,k2)
+    x=gens(R)[k2]
+    z=gens(R)[1]
+    if k>=0
+        y=x^(k)
+        f2=EvaluateFirst(R,f,z*y);
+        f3=RemoveContent(R,f2,k2);
+        return f3;
+    else
+        f2=EvaluateNegativePowers(R,f,k,k2);
+        f3=RemoveContent(R,f2,k2);
+        return f3;
+    end
+end
+
+function EvaluateNegativePowers(R,f,k,k2)
+    ### Calculate x^{nk3}*f(x^{k}z), where x=gens(R)(k2) and k<0, k3=-k; 
+    K=base_ring(R);
+    x=gens(R)[k2];
+    n=degree(f,1);
+    k3=-k;
+    @assert k3>0;
+    V=StandardRepresentation(R,f)
+    C = MPolyBuildCtx(R)
+    T=[];
+    c=length(V)
+        for i in 1:c 
+            h=V[i];
+            S=collect(terms(h));
+            for j in 1:length(S)
+                ff=copy(S[j])
+                r=collect(exponents(ff))[1];
+                cff=collect(coefficients(ff))[1];
+                r0=copy(r);
+                r0[k2]=r[k2]+n*k3-(i-1)*k3;
+                push_term!(C, K(cff), r0);
+            end
+            gg=finish(C);
+            push!(T,gg);
+        end
+    fnew=SRtoElement(T,R);
+    return fnew;
+end
+
+function VectorToTropicalPolynomial(V)
+    ### This code takes a vector V containing elements of a tropical semiring, and produces
+    ## the tropical polynomial whose x^{i-1}-coefficient is V[i]
+    R,x = polynomial_ring(tropical_semiring(min),:x)
+    nul=zero(R)
+    c=length(V)
+    f=nul
+    for i in 1:c
+        f=V[i]*x^(i-1)+f
+    end
+    return f
+end
+
+function ValuationPolynomial(R,f,k)
+    ###The Gauss valuation of f as a polynomial in gens(R)[1] wrt the k-th variable.  
+    Rtrop= tropical_semiring(min)
+    V=StandardRepresentation(R,f)
+    deg=degree(f,1)
+    #W=[zero(Rtrop) for i in 1:deg+1]
+    SS=zero(Rtrop)
+    for i in 1:deg+1
+        W=Valuation(R,V[i],k)
+        SS=SS+W;
+    end
+    SS
+    return SS
+end
+
+function RemoveContent(R,f,k)
+    K=base_ring(R);
+    ### This function removes the content of f with respect to the k-th variable of R.
+    c=ValuationPolynomial(R,f,k)
+    ###add case where polynomial is zero 
+    c=Int64(c)
+    if c ==zero(R)
+        return f
+    end
+    C = MPolyBuildCtx(R)
+    S=collect(terms(f))
+    for i in 1:length(S)
+        ff=S[i]
+        r=collect(exponents(ff))
+        cff=collect(coefficients(ff))[1]
+        s=r[1]
+        zdegree=s[1]
+        r0=s
+        r0[k]=s[k]-c 
+        push_term!(C, K(cff), r0);
+    end
+    gg=finish(C)
+    return gg
+end
+
+
+###
+###
+
+
+
+
+
+###These are general purpose functions that write univariate polynomials in a standard representation, 
+###return from a standard representation to an ordinary polynomial,
+###transport polynomials from one ring to another, evaluate univariate polynomials at polynomials,
+###extract roots of degree-one polynomials, and check whether a polynomial is a unit modulo an ideal.  
+
+function StandardRepresentation(R,f)
+    ### This returns the coefficients of f with respect to the first variable of the ambient polynomial ring R. 
+    ##Input: Polynomial f in R, a polynomial ring R.
+    ##Output: A vector V of length deg(f,1)+1, where V[i] is the coefficient of x^{i-1} in f.
+    deg=degree(f,1)
+    S=collect(terms(f))
+    ss=length(S)
+    V=[zero(R) for i in 1:deg+1]
+    C = MPolyBuildCtx(R)
+    for i in 1:ss 
+        ff=S[i]
+        r=collect(exponents(ff))
+        c=collect(coefficients(ff))[1]
+        s=r[1]
+        zdegree=s[1]
+        r0=s
+        r0[1]=0 
+        push_term!(C, K(c), r0);
+        V[zdegree+1]=V[zdegree+1]+finish(C)
+    end 
+    return V 
+end   
+
+function SRtoElement(V,R)
+    ### This takes a vector of elements in R, and produces the polynomial in R given by
+    ### f=\sum V[i]*z^(i-1), where z is the first variable of R. 
+    ###Input: A vector V of elements in R.
+    ###Output: A polynomial f in R. 
+    z=gens(R)[1];
+    f=zero(R);
+    for i in 1:length(V)
+        f=V[i]*z^(i-1)+f;
+    end
+    return f
+end 
+
+function ReInterpret(R,d1,h)
+        ### This function takes a polynomial h in the ring R with d1 coefficient variables, and replaces
+        ### the first variable "z" by the new variable. 
+    S=gens(R)
+    S[1]=gens(R)[d1+1]
+    return evaluate(h,S)
+end
+
+function EvaluateFirst(R,h,g)
+        ### This function takes a polynomial h in the ring R, and replaces
+        ### the first variable "z" in h, by g. 
+    S=gens(R)
+    S[1]=g
+    return evaluate(h,S)
+end
+
+function ExtractRoot(R,f)
+    @assert degree(f,1) == 1
+    for i in 2:length(gens(R))
+        f=RemoveContent(R,f,i)
+    end
+
+    V=StandardRepresentation(R,f);
+    c=V[2]
+    root=[R(0) R(0)]
+    if is_unit(c) == true
+        root[1]=-V[1]/c;
+        root[2]=R(1);
+    else
+        root[1]=-V[1];
+        root[2]=V[2];
+    end 
+    return root;
+end
+
+
+function IsUnitModuloIdeal(R,J,f)
+    z=gens(R)[1]
+    H=z*f-1
+    g=FactorDomain(R,J,H)[2];
+    gnew=ExtractRoot(R,g)[2]
+    if gnew == 1
+        return true, ExtractRoot(R,g)[1]
+    else 
+        return false
+    end
+end
+
+
+function ScaledTranslation(R,f,a,b)
+    ###This function takes a polynomial f=sum_{i=0}^{n}c_{i}z^{i} in R, and returns 
+    ### the polynomial f1=\sum c_{i}b^{n-i}(bz+a)^{i}. We call this the scaled translation of f with respect to a and b. 
+    ### Here a and b are elements of the ambient ring R. 
+    ### Note that f1 has the same roots as f(z+a/b). 
+    ### Input: Polynomial ring R with covering variable z=gens(R)[1], polynomial f\in{R}, elements a and b.
+    ### Output: The scaled translation of f with respect to a and b. 
+    z=gens(R)[1];
+    V=StandardRepresentation(R,f);
+    d=degree(f,1);
+    c=length(V);
+        ###Must have d+1=c
+    W=[]
+    for i in 1:(c)
+        s=d-i+1
+        rnew=V[i]*b^(s)
+        push!(W,rnew)
+    end
+    ffirst=SRtoElement(W,R)
+    fnew=EvaluateFirst(R,ffirst,b*z+a)
+    return fnew
+end
+
+
+
+function RetrieveNewPolynomialsEtale(S,C,i)
+    f=C[i][1];
+    T=[];
+    for g in S 
+        r=copy(C[i][6]);
+        W=copy(C[i][7]);
+        AlgPols=C[i][3];
+        R=C[i][2];
+        c1=C[i][4];
+        c2=C[i][5];
+        if degree(g,1)==1
+            ###The new root
+            V=ExtractRoot(R,g);
+            a=V[1];
+            b=V[2];
+            Gamma=[V,r];
+            push!(W,Gamma);
+            ###The new polynomial
+            fnew=ScaledTranslation(R,f,a,b);
+            fnew2=ReducePolynomialModuloIdeal(R,fnew,AlgPols);
+            ###The new vector 
+            w=[fnew2,R,AlgPols,c1,c2,r,W,"tropical"]; 
+            push!(T,w)
+                  ###Update scaled polynomial and the current approximation. 
+        end
+        if degree(g,1)>1
+            R2,d1,d2,embed,AlgPolsNew,NewCoefficient,CoveringVariable,CurrentParameter=AlgebraFromPolynomial(R,c1,c2,AlgPols,g);
+            ###The new root
+            V=[R2(NewCoefficient),R2(1)]
+            Gamma=[V,r];
+            push!(W,Gamma);
+            ###The new polynomial
+            gnew=embed(f)
+            gnew2=ScaledTranslation(R2,gnew,NewCoefficient,1);
+            gnew3=ReducePolynomialModuloIdeal(R2,gnew2,AlgPolsNew);
+            ###The new vector
+            w=[gnew3,R2,AlgPolsNew,d1,d2,r,W,"tropical"];
+            push!(T,w);
+        end 
+    end
+    splice!(C,i:i,T);
+    return C;
+end 
+
+function RetrieveNewPolynomialsTropical(S,C,i)
+    T=[];
+    f=C[i][1];
+    R=C[i][2];
+    AlgPols=C[i][3];
+    c1=C[i][4];
+    c2=C[i][5];
+    r=length(gens(R));
+    r0=Int64(C[i][6]);
+    for c in S
+        W=copy(C[i][7]);
+        if c>0 
+            d=Int64(c) 
+            fnew2=ValuationScaling(R,f,d,r);
+            w=[fnew2,R,AlgPols,c1,c2,r0+d,W,"etale"]
+            push!(T,w)
+        end
+    end
+    splice!(C,i:i,T)
+    return C;
+        ###We assume here that c is an integer, which is always the case under the assumptions of our algorithm.     
+end
+
+
+function InitialTropicalization(C)
+    ### This function calculates the different tropical roots of the polynomial C[1][1], and creates a new polynomial
+    ### for every tropical root>0.  
+    ### Input: Standard array C.
+    ### Output: New array C with added vectors for every tropical root>0. These contain the scaled polynomials 
+    ### together with updated approximation heights. 
+    f=C[1][1]; ###Assume there is only one polynomial in C
+    R=C[1][2];
+    c=length(gens(R));
+    S=TropicalRoots(R,f,c)
+    T=[];
+    AlgPols=C[1][3];
+    c1=C[1][4];
+    c2=C[1][5];
+    W=C[1][7];
+    r=length(gens(R));
+    r0=Int64(C[1][6]);
+    for s in S 
+        d=Int64(s) 
+        fnew2=ValuationScaling(R,f,d,r);
+        w=[fnew2,R,AlgPols,c1,c2,d,W,"etale"];
+        push!(T,w)
+    end 
+    splice!(C,1:1,T);
+    return C;
+end
+
+
+function IterationNP(C,j,R000)
+    #The integer r0 is the global approximation height. This function calculates a discrete NP 
+    ###approximation of the polynomial C[j][1] up to height R000. 
+    ###Whenever multiple options occur during either the tropical or etale parts of the algorithm,
+    ###this replaces the current polynomial by a set of new polynomials. 
+    ###The current loop will then continue with the first of this set of polynomials. 
+    r0=C[j][6];
+    while r0<R000
+        if C[j][8]=="etale"
+            R=C[j][2];
+            f=C[j][1];
+            red=ReductionMap(R,0);
+            g=red(f);
+            if degree(g,1)==1
+                S1=[g];
+            else
+                J=ideal(R,C[j][3]);
+                S=FactorDomain(R,J,g);
+                S1=FilterFactor(R,S);
+            end
+            C=RetrieveNewPolynomialsEtale(S1,C,j);
+        end
+        ###The following does not check whether the current polynomial has infinity as a tropical root.
+        ###That is, it does not check whether the constant coefficient is zero or not.
+        ###In this case, the roots function in the tropical package does not return infinity as a root---> have to fix this.  
+        if C[j][8]=="tropical"
+            R=C[j][2];
+            c=length(gens(R));
+            f=C[j][1];
+            B=StandardRepresentation(R,f);
+                if B[1]==0
+                    C[j][6]="infty"
+                    r0=R000+1;
+                else
+                    S=TropicalRoots(R,f,c);
+                    C=RetrieveNewPolynomialsTropical(S,C,j);
+                    r0=C[j][6];
+                end
+        end
+    end 
+    return C;
+end
+
+
